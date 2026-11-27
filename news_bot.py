@@ -78,6 +78,12 @@ DIRECT_FEEDS = {
 # ---------------------------------------------------------------------------
 WATCH_QUERIES = {
     "Bloom Energy": '"Bloom Energy"',
+    "Orsted": '"Orsted" OR "Ørsted"',
+    "Vestas": '"Vestas"',
+    "Nordex": '"Nordex"',
+    "Siemens Gamesa": '"Siemens Gamesa"',
+    "GE Vernova": '"GE Vernova"',
+    "First Solar": '"First Solar"',
 }
 
 # 주식 보유 공시·매매 알림 같은 자동 생성 기사 걸러내기
@@ -252,6 +258,29 @@ CATEGORIES = {
 # ---------------------------------------------------------------------------
 # [추가] 정책/법안 키워드: 모든 카테고리의 정책 하위주제에 한 번에 붙임
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# [추가] 관심 기업 카테고리 (Bloom Energy 외). 기업명 + 아래 하위주제 중 하나가 맞아야 게시
+# ---------------------------------------------------------------------------
+WATCH_COMPANY_CORE = {
+    "Orsted": r"[OØ]rsted",
+    "Vestas": r"\bVestas\b",
+    "Nordex": r"\bNordex\b",
+    "Siemens Gamesa": r"Siemens Gamesa|\bSGRE\b",
+    "GE Vernova": r"GE Vernova",
+    # 'the first solar farm' 같은 일반 표현은 제외
+    "First Solar": r"(?<!the )(?<!its )(?<!'s )(?<!’s )\bFirst Solar\b"
+                   r"(?!\s+(farm|park|project|panel|installation|auction|tender|array|station|power plant)s?\b)",
+}
+WATCH_COMPANY_TOPICS = {
+    "딜/계약": r"contract|agreement|\border|\bdeal\b|supply|award|\bPPA\b|\bMW\b|\bGW\b|gigawatt|partnership|data ?cent",
+    "실적": r"earnings|results|quarter|backlog|guidance|revenue|profit|\bloss|outlook|forecast",
+    "프로젝트": r"project|wind farm|offshore|onshore|construction|commission|auction|tender|factory|plant|capacity|turbine",
+    "정책/규제": r"tariff|subsid|tax credit|policy|permit|lease|cancel|halt|stop.?work|lawsuit|court|ban\b|investigat",
+    "기업동향": r"acquir|merger|stake|divest|\bsale\b|\bsells?\b|financing|rights issue|layoff|job cuts|restructur|\bCEO\b|chief executive",
+}
+for _name, _core in WATCH_COMPANY_CORE.items():
+    CATEGORIES[_name] = {"require_topic": True, "core": _core, "topics": dict(WATCH_COMPANY_TOPICS)}
+
 EXTRA_POLICY_KEYWORDS = r"Senat(e|or)|Parliament|National Assembly"
 
 POLICY_TOPICS = {
@@ -263,6 +292,12 @@ POLICY_TOPICS = {
     "Module": "무역/정책",
     "Polysilicon": "정책/무역",
     "Bloom Energy": "정책",
+    "Orsted": "정책/규제",
+    "Vestas": "정책/규제",
+    "Nordex": "정책/규제",
+    "Siemens Gamesa": "정책/규제",
+    "GE Vernova": "정책/규제",
+    "First Solar": "정책/규제",
 }
 for _cat, _topic in POLICY_TOPICS.items():
     if _cat in CATEGORIES and _topic in CATEGORIES[_cat]["topics"]:
@@ -348,6 +383,64 @@ def clean_title(title: str, source: str) -> str:
     return re.sub(r"\s+-\s+[^-]{2,40}$", "", title).strip()
 
 
+# ---------------------------------------------------------------------------
+# [추가] 같은 소식 묶기: 매체마다 제목이 달라도 같은 소식이면 하나만 게시 (요약 전에 걸러 사용량 절약)
+# ---------------------------------------------------------------------------
+DUP_WINDOW_HOURS = 48      # 이 시간 안에 이미 올린 소식과 같으면 다시 올리지 않음
+DUP_MIN_SHARED = 4         # 공통 핵심 단어가 이만큼 이상이고
+DUP_MIN_OVERLAP = 0.6      # 짧은 쪽 제목 단어의 60% 이상이 겹치면 같은 소식으로 봄
+
+_STOP = set("""a an the and or of to in on at for from by with as is are was were be been it its this that
+these those into over after amid about says said say report reports reported according new more than up down
+how why what who will would could may can could just still also us u.s amp vs via""".split())
+_OUTLETS = re.compile(r"\b(reuters|bloomberg|nikkei|cnbc|ft|wsj|guardian|globenewswire|business wire|pr newswire)\b", re.I)
+
+
+def title_tokens(title: str):
+    """제목 → (핵심 단어, 숫자, 고유명사, 제목이 모든 단어 대문자 표기인지)."""
+    t = title.replace("’", "'")
+    for a, b in (("Ø", "O"), ("ø", "o"), ("Æ", "AE"), ("æ", "ae"), ("Å", "A"), ("å", "a")):
+        t = t.replace(a, b)
+    t = _OUTLETS.sub(" ", t)
+    raw = re.findall(r"[A-Za-z0-9]+(?:\.[0-9]+)?", re.sub(r"'s\b", "", t))
+    long_words = [w for w in raw if len(w) > 3 and not w[0].isdigit()]
+    title_case = bool(long_words) and sum(w[0].isupper() for w in long_words) / len(long_words) > 0.7
+    words, nums, ents = set(), set(), set()
+    for i, w in enumerate(raw):
+        lw = w.lower().replace("centre", "center")
+        if lw in _STOP:
+            continue
+        if lw[0].isdigit():
+            nums.add(lw)
+            continue
+        if len(lw) > 3 and lw.endswith("s"):
+            lw = lw[:-1]
+        if len(lw) < 2:
+            continue
+        words.add(lw)
+        if i > 0 and w[0].isupper():
+            ents.add(lw)
+    return words, nums, ents, title_case
+
+
+def same_story(a, b) -> bool:
+    (wa, na, ea, tca), (wb, nb_, eb, tcb) = a, b
+    if na and nb_ and not (na & nb_):          # 숫자가 서로 다르면(500MW vs 1GW) 다른 소식
+        return False
+    # 문장형 제목끼리: 각자에만 있는 고유명사가 있고 공통 고유명사가 3개 미만이면 다른 소식 (Oracle 계약 vs AEP 계약)
+    if not tca and not tcb and (ea - wb) and (eb - wa) and len(ea & eb) < 3:
+        return False
+    shared = len(wa & wb)
+    ratio = shared / max(1, min(len(wa), len(wb)))
+    return (shared >= DUP_MIN_SHARED and ratio >= DUP_MIN_OVERLAP) or (shared >= 5 and ratio >= 0.5)
+
+
+def source_rank(it) -> int:
+    """같은 소식이면 등록 매체(Reuters, Utility Dive 등)를 검색으로 들어온 매체보다 우선."""
+    src = it["source"]
+    return 0 if (src in SOURCES or src in DIRECT_FEEDS or src == "Utility Dive") else 1
+
+
 def load_seen():
     try:
         with open(SEEN_FILE) as f:
@@ -358,7 +451,9 @@ def load_seen():
 
 def save_seen(seen: dict):
     cutoff = time.time() - 14 * 86400
-    seen = {k: v for k, v in seen.items() if v > cutoff}
+    title_cutoff = time.time() - DUP_WINDOW_HOURS * 3600
+    seen = {k: v for k, v in seen.items()
+            if v > (title_cutoff if k.startswith("t|") else cutoff)}
     with open(SEEN_FILE, "w") as f:
         json.dump(seen, f)
 
@@ -552,19 +647,42 @@ def main():
         raise SystemExit("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 환경변수를 설정하세요.")
     seen = load_seen()
 
-    # 1) 이번에 보낼 기사 고르기 (이미 보낸 것·중복 제외, 최대 MAX_PER_RUN건)
-    picked, keys = [], set()
+    # 1) 아직 안 보낸 후보 모으기 (제목이 완전히 같은 것 제외)
+    cands, keys = [], set()
     for it in collect():
         key = title_key(it["title"])
         if key in seen or key in keys:
             continue
         keys.add(key)
         it["key"] = key
-        picked.append(it)
-        if len(picked) >= MAX_PER_RUN:
-            break
+        it["tok"] = title_tokens(it["title"])
+        cands.append(it)
 
-    # 2) 실제 기사 주소 확인 → 홍보성 주소는 버림(다시 잡히지 않게 seen에 기록)
+    # 2) 같은 소식 묶기: 최근 48시간 안에 올린 소식과 같거나, 이번 후보끼리 같은 소식이면 하나만 남김
+    recent = [title_tokens(k[2:]) for k in seen if k.startswith("t|")]
+    groups = []
+    for it in cands:
+        if any(same_story(it["tok"], r) for r in recent):
+            seen[it["key"]] = time.time()          # 이미 올린 소식 → 다시 잡히지 않게 기록
+            print(f"[INFO] 이미 올린 소식과 같아 제외: {it['title'][:70]}")
+            continue
+        for g in groups:
+            if any(same_story(it["tok"], m["tok"]) for m in g):
+                g.append(it)
+                break
+        else:
+            groups.append([it])
+    picked = []
+    for g in groups:
+        best = min(g, key=lambda x: (source_rank(x), x["time"]))
+        for other in g:
+            if other is not best:
+                seen[other["key"]] = time.time()
+                print(f"[INFO] 같은 소식이라 제외: [{other['source']}] {other['title'][:60]}")
+        picked.append(best)
+    picked = picked[:MAX_PER_RUN]
+
+    # 3) 실제 기사 주소 확인 → 홍보성 주소는 버림(다시 잡히지 않게 seen에 기록)
     kept = []
     for it in picked:
         prepare_article(it)
@@ -575,16 +693,17 @@ def main():
         kept.append(it)
     picked = kept
 
-    # 3) Claude로 한 번에 요약
+    # 4) Claude로 한 번에 요약
     summaries = summarize_batch(picked)
 
-    # 4) 전송 (메시지 사이 간격 SEND_INTERVAL초)
+    # 5) 전송 (메시지 사이 간격 SEND_INTERVAL초)
     sent = 0
     for i, it in enumerate(picked, 1):
         if sent:
             time.sleep(SEND_INTERVAL)
         if send_telegram(build_message(it, summaries.get(i))):
             seen[it["key"]] = time.time()
+            seen["t|" + it["title"]] = time.time()      # 같은 소식 판별용으로 제목 보관
             sent += 1
     save_seen(seen)
     print(f"게시 {sent}건")
