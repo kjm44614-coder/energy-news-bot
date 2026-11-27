@@ -124,6 +124,23 @@ def is_market_noise(title: str) -> bool:
     return bool(STOCK_MOVE.search(title)) and not PRICE_WORD.search(title)
 
 
+# [추가] 홍보성·사회공헌·수상·행사·제품 비교시험 기사 걸러내기 (모든 매체에 적용)
+PR_NOISE = re.compile(
+    # 기부·사회공헌
+    r"\bdonat(e|es|ed|ing|ion|ions)\b|charit|philanthrop|scholarship|volunteer|fundrais|\bgala\b|food bank|"
+    # 수상·순위·인증 홍보
+    r"\b(wins?|won|receives?|received|earns?|earned|honou?red|named)\b.{0,40}\b(awards?|prizes?|honou?rs?)\b|"
+    r"earthshot|best places to work|top workplaces|great place to work|"
+    # 제품 비교시험·성능 홍보
+    r"comparison test|field test results|outdoor test|empirical (test|data)|yield gain|\d+\s?Wp\b|"
+    # 전시회·웨비나·행사 홍보
+    r"webinar|trade show|\bbooth\b|exhibition|to showcase|showcases? (at|its|new)|exhibits? at",
+    re.I,
+)
+
+# [추가] 실제 기사 주소에 아래 경로가 있으면 홍보성 게시물로 보고 버림 (예: pv-magazine.com/press-releases/...)
+URL_BLOCK = re.compile(r"/press-releases?/|/sponsored|/partner-content|/brandvoice|/advertorial|/paid-post", re.I)
+
 MIN_TITLE_WORDS = 4   # 'Bloom Energy Corporation'처럼 단어 3개 이하 제목은 버림
 
 
@@ -174,7 +191,7 @@ CATEGORIES = {
         "require_topic": True,
         "core": r"wind (farm|power|turbine|energy|project|park|auction)|offshore wind|onshore wind|Vestas|Siemens Gamesa|Ørsted|Orsted|GE Vernova|Goldwind|Mingyang|Nordex|Vineyard Wind|Revolution Wind|Empire Wind|Sunrise Wind|SouthCoast Wind|Atlantic Shores|US Wind|Coastal Virginia Offshore|Hornsea|Dogger Bank|wind offshore",
         "topics": {
-            "프로젝트": r"construction|commission|auction|tender|bid|energi[sz]ed|online|first power|installation",
+            "프로젝트": r"construction|commission|auction|tender|bid|energi[sz]ed|online|first power|installation|contract|award|\bGW\b|\bMW\b|gigawatt",
             "규제": r"permit|approval|cancel|lease|subsid|stop.?work|revok|suspend|halt",
             "공급망": r"order|backlog|earnings|results|supply chain|blade|nacelle|component|vessel|cable",
             "기업동향": r"acquir|acquisition|merger|\bM&A\b|partnership|joint venture|stake|divest",
@@ -358,7 +375,7 @@ def collect():
             if ts and ts < cutoff:
                 continue
             title = clean_title(e.get("title", ""), name)
-            if not title or is_market_noise(title):
+            if not title or is_market_noise(title) or PR_NOISE.search(title):
                 continue
             if len(title.split()) < MIN_TITLE_WORDS:
                 continue
@@ -438,7 +455,7 @@ SUMMARY_PROMPT = """아래 [기사 목록]의 각 기사를 읽고, 기사마다
 [핵심 작성 규칙]
 - 1~2문장, 120자 안팎. 개조식 말투로 '~함', '~임', '~전망'처럼 끝냄
 - 누가, 무엇을, 얼마나(용량·금액·날짜 등 숫자)를 우선으로 넣음
-- 기사에 없는 내용은 절대 추측하지 않음. 본문이 없으면 제목과 RSS 요약에 있는 사실만 씀
+- 기사에 없는 내용은 절대 추측하지 않음. 본문이 없으면 제목과 RSS 요약에 있는 사실만 1문장으로 씀. '본문이 없어', '확인 불가', '세부 내용 미공개' 같은 설명은 절대 쓰지 않음
 
 [키워드 작성 규칙]
 - 4~6개. 띄어쓰기 없는 한국어 명사 위주 (예: 데이터센터규제, 요금보호, AI데이터센터전력)
@@ -547,12 +564,21 @@ def main():
         if len(picked) >= MAX_PER_RUN:
             break
 
-    # 2) 본문 수집 후 Claude로 한 번에 요약
+    # 2) 실제 기사 주소 확인 → 홍보성 주소는 버림(다시 잡히지 않게 seen에 기록)
+    kept = []
     for it in picked:
         prepare_article(it)
+        if URL_BLOCK.search(it["link"]):
+            print(f"[INFO] 홍보성 주소라 제외: {it['link']}")
+            seen[it["key"]] = time.time()
+            continue
+        kept.append(it)
+    picked = kept
+
+    # 3) Claude로 한 번에 요약
     summaries = summarize_batch(picked)
 
-    # 3) 전송 (메시지 사이 간격 SEND_INTERVAL초)
+    # 4) 전송 (메시지 사이 간격 SEND_INTERVAL초)
     sent = 0
     for i, it in enumerate(picked, 1):
         if sent:
