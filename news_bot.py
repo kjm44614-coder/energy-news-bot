@@ -5,7 +5,8 @@
 환경변수:
   TELEGRAM_BOT_TOKEN  (필수) BotFather에서 받은 토큰
   TELEGRAM_CHAT_ID    (필수) 채널 @username 또는 -100xxxxxxxxxx
-  ANTHROPIC_API_KEY   (선택) 있으면 제목을 한국어로 번역해서 같이 게시
+  CLAUDE_CODE_OAUTH_TOKEN (권장) Claude Pro 구독 토큰(claude setup-token). 있으면 기사 본문을 읽고
+                          '✔ 핵심 / ✔ 키워드'를 한국어로 작성. 1회 실행마다 Claude를 한 번만 호출함
 """
 import os
 import re
@@ -13,6 +14,8 @@ import json
 import time
 import hashlib
 import html
+import shutil
+import subprocess
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote
 
@@ -21,13 +24,21 @@ import requests
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY")
+CLAUDE_TOKEN = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
 
 SEEN_FILE = "seen.json"
 LOOKBACK_HOURS = 3      # 이 시간보다 오래된 기사는 무시
 MAX_PER_RUN = 15        # 1회 실행당 최대 게시 수 (첫 실행 폭주 방지)
 SEND_INTERVAL = 30       # 메시지 간 대기(초) - 텔레그램 rate limit 대응
 HEADERS = {"User-Agent": "Mozilla/5.0 (energy-news-bot)"}
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/130.0 Safari/537.36",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+SUMMARY_MODEL = "haiku"              # 요약에 쓰는 Claude 모델 (Pro 사용량을 아끼려고 가장 가벼운 모델)
+MAX_ARTICLE_CHARS = 4000             # 기사당 Claude에 넘기는 본문 최대 글자 수
+SHOW_SOURCE = False                  # True로 바꾸면 메시지 맨 아래에 '📰 매체명'을 표시
 
 # ---------------------------------------------------------------------------
 # 1) 소스: 도메인 기반 (Google News RSS의 site: 검색을 이용 -> RSS 없는 매체도 커버)
@@ -58,7 +69,7 @@ SOURCES = {
 
 DIRECT_FEEDS = {
     # "PV Magazine (RSS)": "https://www.pv-magazine.com/feed/",   # 예시: 직접 확인 후 추가
-      "Utility Dive (RSS)": "https://www.utilitydive.com/feeds/news/",
+    "Utility Dive (RSS)": "https://www.utilitydive.com/feeds/news/",
 }
 
 
@@ -71,10 +82,49 @@ WATCH_QUERIES = {
 
 # 주식 보유 공시·매매 알림 같은 자동 생성 기사 걸러내기
 WATCH_NOISE = re.compile(
-    r"shares (sold|bought|acquired|purchased) by|stake (in|raised|lowered|trimmed|boosted|cut)|"
-    r"position in|holdings in|\b13F\b|short interest|unusual options",
+    r"shares (sold|bought|acquired|purchased) by|"
+    r"(increases|boosts|raises|lifts|lowers|trims|cuts|reduces|sells|buys|acquires|takes) (its |a )?(new )?"
+    r"(stake|position|holdings) in .{0,40}\b(Inc|Corp|Corporation|Ltd|NYSE|NASDAQ)\b|"
+    r"\b13F\b|short interest|unusual options",
     re.I,
 )
+
+# [추가] 주가 등락·증시 해설·시장규모 홍보·팩트체크 등 불필요 기사 걸러내기 (모든 매체에 적용)
+MARKET_NOISE = re.compile(
+    # 주가 등락 (원자재·전력 '가격' 기사는 아래 STOCK_MOVE 규칙에서 따로 처리)
+    r"shares (gap|drop|fall|slide|sink|plunge|tumble|jump|rise|soar|surge|rally|climb)|gap (down|up)|"
+    r"(stock|share|market|sector|tech|equity) sell-?off|sell-?off (deepens|continues|spreads)|"
+    r"investors (cool|sour|flee|pile)|AI (power )?trade|"
+    # 종목 해설·투자 권유
+    r"\bstock\b|blue-?chip|price (target|prediction|forecast)|time to (buy|sell)|"
+    r"\b(upgraded|downgraded)\b|worth \$\d|how (low|high|far) could|how much you would have made|"
+    r"what[’']?s going on with|holds calls|call options|"
+    r"\(?\b(NYSE|NASDAQ)\s*:|:\s*(NYSE|NASDAQ)\)|"
+    # 주주소송 법무법인 홍보
+    r"investigation initiated|investigates the officers|class action|shareholder alert|"
+    # 시장규모 리포트 홍보
+    r"market (seen|expected|projected|forecast|set) (at|to) (reach |hit |be worth )?(USD ?|US)?\$|"
+    r"market (to reach|worth) (USD ?|US)?\$|market size|\bCAGR\b|"
+    # 팩트체크
+    r"fact ?check",
+    re.I,
+)
+# 'OO falls 8%' 같은 주가 등락 제목. 단, 제목에 price/prices가 있으면(원자재·전력 가격 기사) 차단하지 않음
+STOCK_MOVE = re.compile(
+    r"\b(falls?|drops?|slides?|sinks?|plunges?|tumbles?|soars?|surges?|rall(y|ies)|climbs?|jumps?)\s+"
+    r"(nearly\s+|about\s+|over\s+|more than\s+)?\d+(\.\d+)?%",
+    re.I,
+)
+PRICE_WORD = re.compile(r"\bprices?\b|revenue|sales|orders|output|demand|installations", re.I)
+
+
+def is_market_noise(title: str) -> bool:
+    if WATCH_NOISE.search(title) or MARKET_NOISE.search(title):
+        return True
+    return bool(STOCK_MOVE.search(title)) and not PRICE_WORD.search(title)
+
+
+MIN_TITLE_WORDS = 4   # 'Bloom Energy Corporation'처럼 단어 3개 이하 제목은 버림
 
 
 def google_news_query_url(query: str) -> str:
@@ -105,26 +155,30 @@ CATEGORIES = {
             "딜/투자": r"\bPPA\b|power purchase|supply agreement|acquir|acquisition|merger|\bM&A\b|invest|billion|joint venture|stake|to build|unveil|announce",
             "규제/인허가": r"permit|zoning|moratorium|delay|opposition|residents|water|interconnection|grid connection|regulat|approval|\bban\b|policy",
             "운영 리스크": r"outage|shut ?down|curtail|blackout|grid (access|constraint)|power (shortage|constraint)|fire",
+            "전력수요": r"demand|load growth|capacity|electricity|power (needs|use|consumption|supply)",
         },
     },
     "Solar": {
-        "require_topic": False,
+        "require_topic": True,
         "core": r"\bsolar\b|photovoltaic|\bPV\b|perovskite",
         "topics": {
             "공급망": r"polysilicon|wafer|\bcells?\b|module|price|capacity|curtail|cut(s|ting)? output|overcapacity",
             "정책/무역": r"tariff|subsid|tax credit|anti-?dumping|countervailing|Section 232|\bFEOC\b|\b45X\b|\bITC\b|duties|trade|permit",
-            "프로젝트": r"\bPPA\b|gigawatt|\bGW\b|\bMW\b|solar (farm|park|plant|project)|commission|groundbreaking|energi[sz]ed|online",
+            "프로젝트": r"\bPPA\b|gigawatt|\bGW\b|\bMW\b|solar (farm|park|project)|solar-plus-storage|hybrid|commission|groundbreaking|energi[sz]ed|online",
+            "시장/수요": r"installation|demand|market|decline|slump|boom|forecast|outlook|\bcosts?\b|LCOE",
+            "기업/제조": r"factory|facility|manufactur|expan|layoff|bankrupt|acquir|merger|earnings|results|quarterly|guidance",
             "기술": r"efficiency|perovskite|TOPCon|\bHJT\b|tandem|back.?contact|record",
         },
     },
     "Wind": {
-        "require_topic": False,
-        "core": r"wind (farm|power|turbine|energy|project|park|auction)|offshore wind|onshore wind|Vestas|Siemens Gamesa|Ørsted|Orsted|GE Vernova|Goldwind|Mingyang|Nordex|Vineyard Wind",
+        "require_topic": True,
+        "core": r"wind (farm|power|turbine|energy|project|park|auction)|offshore wind|onshore wind|Vestas|Siemens Gamesa|Ørsted|Orsted|GE Vernova|Goldwind|Mingyang|Nordex|Vineyard Wind|Revolution Wind|Empire Wind|Sunrise Wind|SouthCoast Wind|Atlantic Shores|US Wind|Coastal Virginia Offshore|Hornsea|Dogger Bank|wind offshore",
         "topics": {
             "프로젝트": r"construction|commission|auction|tender|bid|energi[sz]ed|online|first power|installation",
             "규제": r"permit|approval|cancel|lease|subsid|stop.?work|revok|suspend|halt",
             "공급망": r"order|backlog|earnings|results|supply chain|blade|nacelle|component|vessel|cable",
             "기업동향": r"acquir|acquisition|merger|\bM&A\b|partnership|joint venture|stake|divest",
+            "정책/통상": r"\bEU\b|policy|government|China|Chinese|tariff|trade|security|software|cyber|protest|opposition|lawsuit|court",
         },
     },
     "Fuelcell": {
@@ -139,7 +193,7 @@ CATEGORIES = {
     },
     "Electricity": {
         "require_topic": True,
-        "core": r"electricity|power grid|power (price|prices|demand|market)|wholesale power|blackout|power outage|transmission (line|grid|investment)|capacity market|peak demand|power ?lines?",
+        "core": r"electricity|power grid|power (price|prices|demand|market)|wholesale power|blackout|power outage|transmission (line|grid|investment)|capacity (market|auction)|peak demand|power ?lines?|\bPJM\b|\bERCOT\b|\bMISO\b|\bCAISO\b|grid operator",
         "topics": {
             "수급/가격": r"price|prices|wholesale|peak|demand|outage|blackout|shortage|record|spot",
             "정책/규제": r"tariff|rate case|rate hike|regulat|grid plan|transmission|FERC|policy|approve|permit",
@@ -149,7 +203,7 @@ CATEGORIES = {
     },
     "Module": {
         "require_topic": False,
-        "core": r"(solar|PV) modules?|module (price|prices|maker|makers|manufactur|shipment)|Jinko|LONGi|Trina|JA Solar|Canadian Solar",
+        "core": r"(solar|PV) modules?|module (price|prices|maker|makers|manufactur|shipment)|Jinko|\bLONGi\b|\bTrina\b|JA Solar|Canadian Solar",
         "topics": {
             "가격/공급": r"price|prices|capacity|supply|shipment|inventory",
             "무역/정책": r"tariff|duties|origin|anti-?dumping|customs|\bFEOC\b|trade",
@@ -158,14 +212,14 @@ CATEGORIES = {
     },
     "Polysilicon": {
         "require_topic": False,
-        "core": r"polysilicon|Tongwei|GCL Tech|Daqo|Wacker|\bOCI\b|Hemlock Semiconductor|silicon metal",
+        "core": r"polysilicon|Tongwei|GCL Tech|\bDaqo\b|\bWacker\b|\bOCI\b|Hemlock Semiconductor|silicon metal",
         "topics": {
             "가격/생산": r"price|prices|output|production|inventory|stockpile|utili[sz]ation",
             "정책/무역": r"tariff|export|Section 232|investigation|anti-?dumping|control|duties",
             "기업동향": r"expansion|cut|curtail|shutdown|bankrupt|consolidat|acquir|merger|plant",
         },
     },
-      "Bloom Energy": {
+    "Bloom Energy": {
         "require_topic": False,
         "core": r"Bloom Energy",
         "topics": {
@@ -304,7 +358,9 @@ def collect():
             if ts and ts < cutoff:
                 continue
             title = clean_title(e.get("title", ""), name)
-            if not title or WATCH_NOISE.search(title):
+            if not title or is_market_noise(title):
+                continue
+            if len(title.split()) < MIN_TITLE_WORDS:
                 continue
             summary = strip_html(e.get("summary", ""))
             hits = classify(f"{title} {summary}")
@@ -314,7 +370,7 @@ def collect():
                 continue
             items.append({
                 "source": entry_source(e, name), "title": title, "link": e.get("link", ""),
-                "time": ts or datetime.now(timezone.utc), "hits": hits,
+                "time": ts or datetime.now(timezone.utc), "hits": hits, "summary": summary,
             })
     items.sort(key=lambda x: x["time"])
     items = fetch_utilitydive_home() + items
@@ -324,43 +380,144 @@ def collect():
 # ---------------------------------------------------------------------------
 # 4) 번역(선택) / 텔레그램 전송
 # ---------------------------------------------------------------------------
-def ko_title(title: str) -> str:
-    if not ANTHROPIC_KEY:
-        return ""
+def resolve_google_news_url(url: str) -> str:
+    """Google 뉴스 RSS 링크(news.google.com/rss/articles/...)를 실제 기사 주소로 바꿈. 실패하면 원래 주소."""
+    if "news.google.com" not in url:
+        return url
     try:
+        from bs4 import BeautifulSoup
+        art_id = url.split("?")[0].rstrip("/").split("/")[-1]
+        r = requests.get(f"https://news.google.com/articles/{art_id}", headers=BROWSER_HEADERS, timeout=15)
+        r.raise_for_status()
+        div = BeautifulSoup(r.text, "html.parser").select_one("c-wiz > div[data-n-a-sg]")
+        if not div:
+            return url
+        sig, ts = div["data-n-a-sg"], div["data-n-a-ts"]
+        req = [["Fbv4je",
+                '["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",null,1,null,null,null,null,null,0,1],'
+                f'"X","X",1,[1,1,1],1,1,null,0,0,null,0],"{art_id}",{ts},"{sig}"]']]
         r = requests.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={"x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01",
-                     "content-type": "application/json"},
-            json={"model": "claude-haiku-4-5-20251001", "max_tokens": 200,
-                  "messages": [{"role": "user",
-                                "content": f"다음 영어 뉴스 제목을 자연스러운 한국어 한 줄로 번역해. 번역문만 출력.\n{title}"}]},
-            timeout=30,
+            "https://news.google.com/_/DotsSplashUi/data/batchexecute",
+            headers={"content-type": "application/x-www-form-urlencoded;charset=UTF-8", **BROWSER_HEADERS},
+            data=f"f.req={quote(json.dumps([req]))}",
+            timeout=15,
         )
-        return r.json()["content"][0]["text"].strip()
+        r.raise_for_status()
+        chunk = json.loads(r.text.split("\n\n")[1])[:-2]
+        real = json.loads(chunk[0][2])[1]
+        return real if real.startswith("http") else url
     except Exception as ex:
-        print(f"[WARN] 번역 실패: {ex}")
+        print(f"[WARN] 구글뉴스 링크 해독 실패: {ex}")
+        return url
+
+
+def fetch_article_text(url: str) -> str:
+    """기사 페이지에서 본문 문단만 뽑아옴. 유료벽·차단이면 빈 문자열."""
+    try:
+        from bs4 import BeautifulSoup
+        r = requests.get(url, headers=BROWSER_HEADERS, timeout=20)
+        r.raise_for_status()
+        soup = BeautifulSoup(r.text, "html.parser")
+        for t in soup(["script", "style", "nav", "header", "footer", "aside", "form", "figure", "noscript"]):
+            t.decompose()
+        root = soup.find("article") or soup.find("main") or soup.body or soup
+        paras = [p.get_text(" ", strip=True) for p in root.find_all("p")]
+        paras = [p for p in paras if len(p) > 40]
+        return "\n".join(paras)[:MAX_ARTICLE_CHARS]
+    except Exception as ex:
+        print(f"[WARN] 본문 수집 실패: {ex}")
         return ""
 
 
-def build_message(it) -> str:
-    tags = []
-    for cat, topics in it["hits"]:
-        tags.append("#" + re.sub(r"[^0-9A-Za-z가-힣]", "", cat))
-        tags += ["#" + re.sub(r"[^0-9A-Za-z가-힣]", "", t) for t in topics[:2]]
-    ko = ko_title(it["title"])
-    lines = [f"<b>{html.escape(it['title'])}</b>"]
-    if ko:
-        lines.append(html.escape(ko))
-    lines.append(f"📰 {html.escape(it['source'])}")
-    lines.append(" ".join(dict.fromkeys(tags)))
-    lines.append(f'<a href="{html.escape(it["link"])}">원문 보기</a>')
+SUMMARY_SYSTEM = "너는 에너지 산업 뉴스를 한국어로 정리하는 애널리스트다. 지시받은 JSON 배열만 출력하고 다른 말은 하지 않는다."
+
+SUMMARY_PROMPT = """아래 [기사 목록]의 각 기사를 읽고, 기사마다 핵심과 키워드를 한국어로 써서 JSON 배열 하나만 출력해.
+
+[{{"id": 1, "핵심": "...", "키워드": ["...", "..."]}}, ...]
+
+[핵심 작성 규칙]
+- 1~2문장, 120자 안팎. 개조식 말투로 '~함', '~임', '~전망'처럼 끝냄
+- 누가, 무엇을, 얼마나(용량·금액·날짜 등 숫자)를 우선으로 넣음
+- 기사에 없는 내용은 절대 추측하지 않음. 본문이 없으면 제목과 RSS 요약에 있는 사실만 씀
+
+[키워드 작성 규칙]
+- 4~6개. 띄어쓰기 없는 한국어 명사 위주 (예: 데이터센터규제, 요금보호, AI데이터센터전력)
+- 국가·주·기업·기관명은 그대로 포함 (예: 캘리포니아, CPUC, 블룸에너지)
+
+[예시]
+제목: California tightens oversight of data center energy use, grid costs
+출력 항목: {{"id": 1, "핵심": "뉴섬 캘리포니아 주지사가 9월 21일 데이터센터 법안 7건에 서명. 전력·용수·토지이용 정보 공개를 강화하고, 계통 비용을 데이터센터가 부담하도록 함", "키워드": ["캘리포니아", "데이터센터규제", "요금보호", "CPUC", "AI데이터센터전력"]}}
+
+[기사 목록]
+{articles}
+"""
+
+
+def prepare_article(it):
+    """구글뉴스 링크를 실제 주소로 바꾸고 본문을 붙여둠."""
+    it["link"] = resolve_google_news_url(it["link"])
+    it["body"] = fetch_article_text(it["link"])
+    print(f"[INFO] 본문 {len(it['body'])}자 확보: {it['title'][:60]}")
+
+
+def summarize_batch(items) -> dict:
+    """여러 기사를 Claude(구독 토큰)에 한 번에 보내 요약. {순번: {'핵심','키워드'}} 반환. 실패하면 빈 dict."""
+    if not items:
+        return {}
+    if not CLAUDE_TOKEN:
+        print("[INFO] CLAUDE_CODE_OAUTH_TOKEN 없음 → 요약 없이 제목만 게시")
+        return {}
+    exe = shutil.which("claude")
+    if not exe:
+        print("[WARN] claude 명령을 찾지 못함 → 요약 없이 제목만 게시")
+        return {}
+    blocks = []
+    for i, it in enumerate(items, 1):
+        blocks.append(
+            f"--- id: {i}\n제목: {it['title']}\n매체: {it['source']}\n"
+            f"RSS 요약: {(it.get('summary') or '(없음)')[:800]}\n본문:\n{it.get('body') or '(본문 없음)'}"
+        )
+    prompt = SUMMARY_PROMPT.format(articles="\n\n".join(blocks))
+    env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+    cmd = [exe, "-p", "--model", SUMMARY_MODEL, "--tools", "", "--system-prompt", SUMMARY_SYSTEM,
+           "--no-session-persistence", "--output-format", "text",
+           "표준입력으로 받은 지시와 기사 목록대로 JSON 배열만 출력해."]
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=300, env=env)
+        if r.returncode != 0:
+            print(f"[WARN] Claude 호출 실패(코드 {r.returncode}): {(r.stderr or r.stdout)[-500:]}")
+            return {}
+        data = json.loads(re.search(r"\[.*\]", r.stdout, re.S).group(0))
+        out = {}
+        for d in data:
+            core = str(d.get("핵심", "")).strip()
+            if core:
+                kws = [str(k).strip() for k in d.get("키워드", []) if str(k).strip()]
+                out[int(d.get("id"))] = {"핵심": core, "키워드": kws}
+        print(f"[INFO] Claude 요약 {len(out)}/{len(items)}건 완료")
+        return out
+    except Exception as ex:
+        print(f"[WARN] 요약 실패: {ex}")
+        return {}
+
+
+def build_message(it, s=None) -> str:
+    s = s or {}
+    title = f'<b><a href="{html.escape(it["link"])}">{html.escape(it["title"])}</a></b>'
+    lines = [title]
+    if s:
+        lines += ["", "<b>✔ 핵심</b>", html.escape(s["핵심"])]
+        if s["키워드"]:
+            lines += ["", "<b>✔ 키워드</b>", html.escape(", ".join(s["키워드"]))]
+    if SHOW_SOURCE or not s:
+        lines += ["", f"📰 {html.escape(it['source'])}"]
     return "\n".join(lines)
 
 
 def send_telegram(text: str) -> bool:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"}
+    payload = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML",
+               "link_preview_options": {"is_disabled": True}}
     for _ in range(3):
         r = requests.post(url, json=payload, timeout=20)
         if r.status_code == 200:
@@ -377,17 +534,32 @@ def main():
     if not BOT_TOKEN or not CHAT_ID:
         raise SystemExit("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 환경변수를 설정하세요.")
     seen = load_seen()
-    sent = 0
+
+    # 1) 이번에 보낼 기사 고르기 (이미 보낸 것·중복 제외, 최대 MAX_PER_RUN건)
+    picked, keys = [], set()
     for it in collect():
         key = title_key(it["title"])
-        if key in seen:
+        if key in seen or key in keys:
             continue
-        if sent >= MAX_PER_RUN:
+        keys.add(key)
+        it["key"] = key
+        picked.append(it)
+        if len(picked) >= MAX_PER_RUN:
             break
-        if send_telegram(build_message(it)):
-            seen[key] = time.time()
-            sent += 1
+
+    # 2) 본문 수집 후 Claude로 한 번에 요약
+    for it in picked:
+        prepare_article(it)
+    summaries = summarize_batch(picked)
+
+    # 3) 전송 (메시지 사이 간격 SEND_INTERVAL초)
+    sent = 0
+    for i, it in enumerate(picked, 1):
+        if sent:
             time.sleep(SEND_INTERVAL)
+        if send_telegram(build_message(it, summaries.get(i))):
+            seen[it["key"]] = time.time()
+            sent += 1
     save_seen(seen)
     print(f"게시 {sent}건")
 
