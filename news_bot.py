@@ -103,7 +103,11 @@ MARKET_NOISE = re.compile(
     r"investors (cool|sour|flee|pile)|AI (power )?trade|"
     # 종목 해설·투자 권유
     r"\bstock\b|blue-?chip|price (target|prediction|forecast)|time to (buy|sell)|"
-    r"\b(upgraded|downgraded)\b|worth \$\d|how (low|high|far) could|how much you would have made|"
+    r"\b(upgraded|downgraded)\b|\bis\b.{0,40}\bworth \$\d|worth \$[\d,.]+k?\s*(now|today)\b|how (low|high|far) could|how much you would have made|"
+    # '$100을 5년 전에 투자했다면' 류의 수익률 계산 기사
+    r"\$[\d,]+(\.\d+)?\s*(k\b)?\s*invested|if you (had )?(invested|bought|put)|"
+    r"\b\d+\s+years? ago\b.{0,40}\bworth\b|"
+    r"\b(beat|outperform(ed)?|trail(ed)?) the (market|s&p)|"
     r"what[’']?s going on with|holds calls|call options|"
     r"\(?\b(NYSE|NASDAQ)\s*:|:\s*(NYSE|NASDAQ)\)|"
     # 주주소송 법무법인 홍보
