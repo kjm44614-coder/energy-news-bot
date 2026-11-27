@@ -38,7 +38,7 @@ BROWSER_HEADERS = {
 }
 SUMMARY_MODEL = "haiku"              # 요약에 쓰는 Claude 모델 (Pro 사용량을 아끼려고 가장 가벼운 모델)
 MAX_ARTICLE_CHARS = 4000             # 기사당 Claude에 넘기는 본문 최대 글자 수
-SHOW_SOURCE = False                  # True로 바꾸면 메시지 맨 아래에 '📰 매체명'을 표시
+SHOW_SOURCE = True                  # True로 바꾸면 메시지 맨 아래에 '📰 매체명'을 표시
 
 # ---------------------------------------------------------------------------
 # 1) 소스: 도메인 기반 (Google News RSS의 site: 검색을 이용 -> RSS 없는 매체도 커버)
