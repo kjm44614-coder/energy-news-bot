@@ -520,14 +520,14 @@ def summarize_batch(items) -> dict:
 
 def build_message(it, s=None) -> str:
     s = s or {}
-    title = f'<b><a href="{html.escape(it["link"])}">{html.escape(it["title"])}</a></b>'
-    lines = [title]
+    lines = [f"<b>{html.escape(it['title'])}</b>"]
     if s:
         lines += ["", "<b>✔ 핵심</b>", html.escape(s["핵심"])]
         if s["키워드"]:
             lines += ["", "<b>✔ 키워드</b>", html.escape(", ".join(s["키워드"]))]
+    lines += ["", f'<a href="{html.escape(it["link"])}">원문보기</a>']
     if SHOW_SOURCE or not s:
-        lines += ["", f"📰 {html.escape(it['source'])}"]
+        lines.append(f"📰 {html.escape(it['source'])}")
     return "\n".join(lines)
 
 
