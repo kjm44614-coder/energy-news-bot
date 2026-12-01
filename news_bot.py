@@ -33,7 +33,8 @@ SEND_INTERVAL = 30       # 메시지 간 대기(초) - 텔레그램 rate limit �
 HEADERS = {"User-Agent": "Mozilla/5.0 (energy-news-bot)"}
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/130.0 Safari/537.36",
+                  "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/rss+xml,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 SUMMARY_MODEL = "haiku"              # 요약에 쓰는 Claude 모델 (Pro 사용량을 아끼려고 가장 가벼운 모델)
@@ -100,6 +101,9 @@ MARKET_NOISE = re.compile(
     # 주가 등락 (원자재·전력 '가격' 기사는 아래 STOCK_MOVE 규칙에서 따로 처리)
     r"shares (gap|drop|fall|slide|sink|plunge|tumble|jump|rise|soar|surge|rally|climb)|gap (down|up)|"
     r"(stock|share|market|sector|tech|equity) sell-?off|sell-?off (deepens|continues|spreads)|"
+    r"\b(AI|tech|energy|solar|clean energy|renewable|utility|nuclear|power|growth|dividend) stocks\b|"
+    r"\bstocks (rebound|rally|rallied|rise|rose|fall|fell|slide|slid|surge|surged|tumble|tumbled)|"
+    r"fair value|undervalued|overvalued|rating (upgrade|downgrade)|"
     r"investors (cool|sour|flee|pile)|AI (power )?trade|"
     # 종목 해설·투자 권유
     r"\bstock\b|blue-?chip|price (target|prediction|forecast)|time to (buy|sell)|"
@@ -121,7 +125,8 @@ MARKET_NOISE = re.compile(
 )
 # 'OO falls 8%' 같은 주가 등락 제목. 단, 제목에 price/prices가 있으면(원자재·전력 가격 기사) 차단하지 않음
 STOCK_MOVE = re.compile(
-    r"\b(falls?|drops?|slides?|sinks?|plunges?|tumbles?|soars?|surges?|rall(y|ies)|climbs?|jumps?)\s+"
+    r"\b(falls?|fell|drops?|dropped|slides?|slid|sinks?|sank|plunges?|plunged|tumbles?|tumbled|soars?|soared|"
+    r"surges?|surged|rall(y|ies|ied)|climbs?|climbed|jumps?|jumped|rises?|rose|gains?|gained)\s+"
     r"(nearly\s+|about\s+|over\s+|more than\s+)?\d+(\.\d+)?%",
     re.I,
 )
@@ -144,12 +149,48 @@ PR_NOISE = re.compile(
     # 제품 비교시험·성능 홍보
     r"comparison test|field test results|outdoor test|empirical (test|data)|yield gain|\d+\s?Wp\b|"
     # 전시회·웨비나·행사 홍보
-    r"webinar|trade show|\bbooth\b|exhibition|to showcase|showcases? (at|its|new)|exhibits? at",
+    r"webinar|trade show|\bbooth\b|exhibition|to showcase|showcases? (at|its|new)|exhibits? at|"
+    # 기사 아닌 매체 섹션 페이지
+    r"^[\w\s&,'-]{0,60}\bnews\s*$",
     re.I,
 )
 
+# [추가] 태양광 소재·셀 '연구' 기사 (연구 표현 + 셀·모듈 소재 표현이 함께 있을 때만 차단)
+RESEARCH_WORDS = re.compile(
+    r"\b(new model|researchers?|scientists?|study|studies|university|laborator(y|ies)|simulation|novel|"
+    r"additives?|coatings?|optimi[sz](es|ed|ing)?|may (affect|impact)|could (affect|impact)|impact of|effects? of)\b", re.I)
+RESEARCH_TECH = re.compile(
+    r"\b(cells?|modules?|perovskite|tandem|wafers?|encapsula\w*|back-?contact|durability|degradation|satellites?|performance)\b", re.I)
+# 셀·모듈 효율 기록 기사 (예: 'LONGi sets 34.85% efficiency record for tandem cell')
+EFFICIENCY_RECORD = re.compile(
+    r"efficiency record|record (conversion )?efficiency|world record .{0,30}(cell|module)|\d+(\.\d+)?\s?% (conversion )?efficiency", re.I)
+
+
+def is_research_noise(title: str) -> bool:
+    if EFFICIENCY_RECORD.search(title):
+        return True
+    return bool(RESEARCH_WORDS.search(title) and RESEARCH_TECH.search(title))
+
+
 # [추가] 실제 기사 주소에 아래 경로가 있으면 홍보성 게시물로 보고 버림 (예: pv-magazine.com/press-releases/...)
 URL_BLOCK = re.compile(r"/press-releases?/|/sponsored|/partner-content|/brandvoice|/advertorial|/paid-post", re.I)
+
+# [추가] 11/27~30 선별 결과 반영: 중요도 낮은 세부 소식
+LOW_VALUE = re.compile(
+    # 시공·운송 세부 단계 (터빈 설치 완료, 블레이드 운송 등)
+    r"completes? (final |last )?(turbine|foundation|monopile|cable|jacket) install|installation (is )?complete|"
+    r"(turbine|foundation|monopile|blade)s? (transport|delivery|deliveries|logistics)|transport (turbine )?blades?|in two pieces|"
+    # 소프트웨어·장비 도입 소식
+    r"\b(to use|uses|selects?|selected|deploys?|adopts?|picks?) .{0,40}\bsoftware\b|"
+    # 원자재 시황 데이터 리포트
+    r"\bspot (trading|prices?|market)\b|\bfutures\b|\bOPIS\b|InfoLink|price (index|assessment|watch|update|report)|"
+    # 종목·헤지펀드 매매 해설
+    r"\$\d+ (entr(y|ies)|exits?)\b|hedge fund|ken griffin|\bcitadel\b|"
+    r"^[^,]{2,40}, [^,]{2,40},? and [^,]{2,40} (gain|benefit|win|rise|rally|surge|jump)s?\b|"
+    # 인도 루피 단위 국내 계약 (crore, INR, Rs)
+    r"\bcrore\b|\bINR\b|\bRs\.? ?[\d,]+",
+    re.I,
+)
 
 MIN_TITLE_WORDS = 4   # 'Bloom Energy Corporation'처럼 단어 3개 이하 제목은 버림
 
@@ -179,15 +220,15 @@ CATEGORIES = {
         "require_topic": True,
         "core": r"data ?cent(er|re)s?|\bAIDC\b|hyperscal|AI (campus|factory|factories)",
         "topics": {
-            "딜/투자": r"\bPPA\b|power purchase|supply agreement|acquir|acquisition|merger|\bM&A\b|invest|billion|joint venture|stake|to build|unveil|announce",
+            "딜/투자": r"\bPPA\b|power purchase|supply agreement|acquir|acquisition|merger|\bM&A\b|invest|billion|joint venture|stake|to build|unveil|announce|\bdeals?\b|\$[\d.]+\s?[BM]\b",
             "규제/인허가": r"permit|zoning|moratorium|delay|opposition|residents|water|interconnection|grid connection|regulat|approval|\bban\b|policy",
             "운영 리스크": r"outage|shut ?down|curtail|blackout|grid (access|constraint)|power (shortage|constraint)|fire",
-            "전력수요": r"demand|load growth|capacity|electricity|power (needs|use|consumption|supply)",
+            "전력수요": r"demand|load growth|large.?load|capacity|electricity|power (needs|use|consumption|supply)|\bgrid\b|utilit(y|ies)",
         },
     },
     "Solar": {
         "require_topic": True,
-        "core": r"\bsolar\b|photovoltaic|\bPV\b|perovskite",
+        "core": r"\bsolar\b|photovoltaic|\bPV\b|perovskite|renewable (energy )?(tender|auction|target|projects?)",
         "topics": {
             "공급망": r"polysilicon|wafer|\bcells?\b|module|price|capacity|curtail|cut(s|ting)? output|overcapacity",
             "정책/무역": r"tariff|subsid|tax credit|anti-?dumping|countervailing|Section 232|\bFEOC\b|\b45X\b|\bITC\b|duties|trade|permit",
@@ -209,7 +250,7 @@ CATEGORIES = {
         },
     },
     "Fuelcell": {
-        "require_topic": False,
+        "require_topic": True,
         "core": r"fuel ?cells?|Bloom Energy|Plug Power|FuelCell Energy|Ballard Power|Doosan Fuel Cell|\bSOFC\b",
         "topics": {
             "딜/계약": r"data ?cent|contract|agreement|order|deploy|supply|megawatt|\bMW\b|\bGW\b",
@@ -220,10 +261,10 @@ CATEGORIES = {
     },
     "Electricity": {
         "require_topic": True,
-        "core": r"electricity|power grid|power (price|prices|demand|market)|wholesale power|blackout|power outage|transmission (line|grid|investment)|capacity (market|auction)|peak demand|power ?lines?|\bPJM\b|\bERCOT\b|\bMISO\b|\bCAISO\b|grid operator",
+        "core": r"electricity|power grid|power (price|prices|demand|market)|wholesale power|blackout|power outage|transmission (line|grid|investment)|capacity (market|auction)|peak demand|power ?lines?|\bPJM\b|\bERCOT\b|\bMISO\b|\bCAISO\b|grid operator|(gas|coal|nuclear|power|peaker) plant|\butilit(y|ies)\b",
         "topics": {
             "수급/가격": r"price|prices|wholesale|peak|demand|outage|blackout|shortage|record|spot",
-            "정책/규제": r"tariff|rate case|rate hike|regulat|grid plan|transmission|FERC|policy|approve|permit",
+            "정책/규제": r"tariff|rate case|rate hike|regulat|grid plan|transmission|FERC|policy|approv|permit|commission",
             "지정학": r"sanction|security|supply (disruption|cut)|gas|LNG|embargo|geopolit",
             "인프라": r"power plant|new plant|investment|interconnect|substation|build|power ?lines?",
         },
@@ -321,6 +362,12 @@ MAJOR_COUNTRIES = re.compile(
 EXCLUDED_COUNTRIES = re.compile(
     r"Sri Lanka|Ukrain|Pakistan|Bangladesh|Nepal|Myanmar|Cambodia|\bLaos\b|Mongolia|"
     r"Kazakh|Uzbek|Kyrgyz|Tajik|Turkmen|Afghan|Armenia|Azerbaijan|Moldova|Belarus|"
+    r"Estonia|Latvia|Lithuania|Russia|Gazprom|Rosatom|"
+    # 중남미 전체 ('New Mexico'는 미국 주, 'British Columbia'는 캐나다라 제외 대상 아님)
+    r"Latin America|South America|Central America|Caribbean|\bLatAm\b|"
+    r"Brazil|\bChile\b|Chilean|Argentin|Colombia|\bPeru\b|Peruvian|(?<!New )Mexic|Ecuador|Bolivia|Venezuela|"
+    r"Uruguay|Paraguay|Guyana|Suriname|Panama|Costa Rica|Guatemala|Honduras|El Salvador|Nicaragua|"
+    r"Dominican Republic|Jamaica|\bCuba\b|Cuban|Haiti|"
     r"Serbia|Bosnia|Albania|Kosovo|Macedonia|Montenegro|"
     r"Africa|Nigeria|Kenya|Ghana|Ethiopia|Egypt|Morocco|Zambia|Zimbabwe|Tanzania|Uganda|Senegal|Namibia|Mozambique"
 )
@@ -369,9 +416,12 @@ def entry_time(e):
 
 def fetch_feed(name: str, url: str):
     try:
-        r = requests.get(url, headers=HEADERS, timeout=20)
+        r = requests.get(url, headers=BROWSER_HEADERS, timeout=20)
         r.raise_for_status()
-        return feedparser.parse(r.content).entries
+        entries = feedparser.parse(r.content).entries
+        if not url.startswith("https://news.google.com"):
+            print(f"[INFO] {name}: {len(entries)}건 수집")
+        return entries
     except Exception as ex:
         print(f"[WARN] {name} 수집 실패: {ex}")
         return []
@@ -474,7 +524,8 @@ def collect():
             if ts and ts < cutoff:
                 continue
             title = clean_title(e.get("title", ""), name)
-            if not title or is_market_noise(title) or PR_NOISE.search(title):
+            if (not title or is_market_noise(title) or PR_NOISE.search(title) or is_research_noise(title)
+                    or LOW_VALUE.search(title)):
                 continue
             if len(title.split()) < MIN_TITLE_WORDS:
                 continue
@@ -722,7 +773,7 @@ UTILITYDIVE_HOME = "https://www.utilitydive.com/"
 def fetch_utilitydive_home():
     try:
         from bs4 import BeautifulSoup
-        r = requests.get(UTILITYDIVE_HOME, headers=HEADERS, timeout=20)
+        r = requests.get(UTILITYDIVE_HOME, headers=BROWSER_HEADERS, timeout=20)
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
     except Exception as ex:
@@ -745,7 +796,9 @@ def fetch_utilitydive_home():
                 picks.append(("TopStories", a))
 
     if not picks:
-        print("[WARN] Utility Dive 홈 구조가 바뀌어 기사를 찾지 못했습니다.")
+        print(f"[WARN] Utility Dive 홈에서 기사를 찾지 못했습니다 (응답 {len(r.text)}자). 차단 또는 구조 변경 가능성")
+    else:
+        print(f"[INFO] Utility Dive 홈: 메인·Top stories {len(picks)}건 확인")
 
     items = []
     for label, a in picks:
