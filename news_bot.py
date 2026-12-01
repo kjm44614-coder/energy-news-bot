@@ -137,13 +137,25 @@ STOCK_MOVE = re.compile(
     r"(nearly\s+|about\s+|over\s+|more than\s+)?\d+(\.\d+)?%",
     re.I,
 )
-PRICE_WORD = re.compile(r"\bprices?\b|revenue|sales|orders|output|demand|installations", re.I)
+PRICE_WORD = re.compile(r"\bprices?\b|revenue|sales|orders|output|demand|installations|capacity|generation|"
+                        r"\bbids?\b|investments?|imports|exports|deployments?|emissions|\bcosts?\b|\bload\b|consumption|production", re.I)
+# 숫자 없이 주가 급등락을 말하는 표현 (예: 'Bloom Energy Rockets On…', '… soars as analyst says…')
+STOCK_VERB = re.compile(
+    r"\b(soar(s|ed|ing)?|surg(e|es|ed|ing)|rocket(s|ed|ing)?|skyrocket(s|ed|ing)?|plung(e|es|ed|ing)|tumbl(e|es|ed|ing)|"
+    r"slump(s|ed|ing)?|jump(s|ed|ing)?|rall(y|ies|ied|ying)|sink(s|ing)?|sank|spik(e|es|ed|ing)|pop(s|ped)?|"
+    r"crater(s|ed)?|nosediv(e|es|ed))\b", re.I)
+# 차트·기술적 분석 용어
+CHART_TALK = re.compile(
+    r"\bbullish\b|\bbearish\b|key resistance|support level|correction low|\bbreakout\b|technical (analysis|outlook)|"
+    r"chart (pattern|signals?)|oversold|overbought|went too far", re.I)
 
 
 def is_market_noise(title: str) -> bool:
     if WATCH_NOISE.search(title) or MARKET_NOISE.search(title):
         return True
-    return bool(STOCK_MOVE.search(title)) and not PRICE_WORD.search(title)
+    if CHART_TALK.search(title):
+        return True
+    return bool(STOCK_MOVE.search(title) or STOCK_VERB.search(title)) and not PRICE_WORD.search(title)
 
 
 # [추가] 홍보성·사회공헌·수상·행사·제품 비교시험 기사 걸러내기 (모든 매체에 적용)
@@ -499,6 +511,42 @@ def same_story(a, b) -> bool:
     return (shared >= DUP_MIN_SHARED and ratio >= DUP_MIN_OVERLAP) or (shared >= 5 and ratio >= 0.5)
 
 
+# ---------------------------------------------------------------------------
+# [추가] 후속 분석 기사 차단: 최근 48시간 안에 올린 소식의 핵심 고유명사를 2개 이상 공유하면서
+#        분석·해설 형식(How big…, What it means, Why…, analysis 등)인 기사는 올리지 않음
+# ---------------------------------------------------------------------------
+FOLLOWUP_MARKERS = re.compile(
+    r"^how (big|much|important|significant|large)\b|^what\b|^why\b|^is\b|^can\b|^will\b|\bexplained\b|\banalysis\b|"
+    r"what (it|this|that|the deal) means|what to know|here[’']?s (what|why|how)|\bimplications?\b|by the numbers|"
+    r"deep dive|\bexplainer\b|could (mean|change|reshape|transform)|\bdwarfs?\b|\btimes (what|the|bigger|larger)\b|"
+    r"\bbigger than\b|\btakeaways?\b|the case for|what[’']?s next|\bQ&A\b|\bopinion\b|\bcommentary\b|"
+    r"breaking down|\bunpack|\bput (into|in) (context|perspective)|\bin context\b|\?\s*$|\?\s", re.I)
+# 고유명사로 보지 않을 흔한 단어 (에너지 업계 일반 용어 포함)
+_GENERIC = set("""energy power data center centre ai fuel cell cells solar wind offshore onshore grid plant plants project
+projects deal deals plan plans use uses using system systems texas campus gw mw gigawatt megawatt billion million company
+companies firm firms new big huge massive major report reports says said order orders contract supply market markets stock
+stocks shares share price prices year years month quarter week day news group corp inc ltd co global world us usa american
+build building built capacity demand electricity utility utilities battery storage gas nuclear hydrogen time times three two
+one four five had has have installed late early about what how why who more most than over into after before
+here there much many made make makes own owning going goes go get gets got still now today tonight sign signs signed
+monday tuesday wednesday thursday friday saturday sunday first last next say week weeks could would should may might
+biggest winner winners loser losers mean means behind inside""".split())
+
+
+def story_entities(title: str) -> set:
+    words = title_tokens(title)[0]
+    return {w for w in words if w not in _GENERIC and len(w) >= 3}
+
+
+def is_followup(it, posted_entities) -> bool:
+    if it.get("source") == "Utility Dive" and any(c == "UtilityDive" for c, _ in it.get("hits", [])):
+        return False                                   # Utility Dive 홈 기사는 항상 게시
+    if not FOLLOWUP_MARKERS.search(it["title"]):
+        return False
+    ents = story_entities(it["title"])
+    return any(len(ents & p) >= 2 for p in posted_entities)
+
+
 def source_rank(it) -> int:
     """같은 소식이면 등록 매체(Reuters, Utility Dive 등)를 검색으로 들어온 매체보다 우선."""
     src = it["source"]
@@ -729,12 +777,18 @@ def main():
 
     # 2) 같은 소식 묶기: 최근 48시간 안에 올린 소식과 같거나, 이번 후보끼리 같은 소식이면 하나만 남김
     recent = [title_tokens(k[2:]) for k in seen if k.startswith("t|")]
+    posted_entities = [story_entities(k[2:]) for k in seen if k.startswith("t|")]
     groups = []
     for it in cands:
         if any(same_story(it["tok"], r) for r in recent):
             seen[it["key"]] = time.time()          # 이미 올린 소식 → 다시 잡히지 않게 기록
             print(f"[INFO] 이미 올린 소식과 같아 제외: {it['title'][:70]}")
             continue
+        if is_followup(it, posted_entities):
+            seen[it["key"]] = time.time()
+            print(f"[INFO] 후속 분석 기사라 제외: {it['title'][:70]}")
+            continue
+        posted_entities.append(story_entities(it["title"]))   # 이번 실행의 앞선 기사도 기준에 포함
         for g in groups:
             if any(same_story(it["tok"], m["tok"]) for m in g):
                 g.append(it)
