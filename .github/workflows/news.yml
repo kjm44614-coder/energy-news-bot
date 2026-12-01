@@ -42,6 +42,7 @@ jobs:
           python news_bot.py
 
       - name: Save seen.json
+        if: always()
         run: |
           git config user.name "github-actions"
           git config user.email "actions@github.com"
