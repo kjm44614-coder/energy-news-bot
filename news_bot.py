@@ -16,6 +16,7 @@ import hashlib
 import html
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote
 
@@ -39,6 +40,8 @@ BROWSER_HEADERS = {
 }
 SUMMARY_MODEL = "haiku"              # 요약에 쓰는 Claude 모델 (Pro 사용량을 아끼려고 가장 가벼운 모델)
 MAX_ARTICLE_CHARS = 4000             # 기사당 Claude에 넘기는 본문 최대 글자 수
+RUN_BUDGET_SEC = 15 * 60             # 봇 1회 실행 시간 예산(초). GitHub 실행 제한(20분) 전에 스스로 마무리
+FETCH_WORKERS = 8                    # 매체·기사 본문을 동시에 몇 개씩 가져올지
 SHOW_SOURCE = True                  # True로 바꾸면 메시지 맨 아래에 '📰 매체명'을 표시
 
 # ---------------------------------------------------------------------------
@@ -104,6 +107,10 @@ MARKET_NOISE = re.compile(
     r"\b(AI|tech|energy|solar|clean energy|renewable|utility|nuclear|power|growth|dividend) stocks\b|"
     r"\bstocks (rebound|rally|rallied|rise|rose|fall|fell|slide|slid|surge|surged|tumble|tumbled)|"
     r"fair value|undervalued|overvalued|rating (upgrade|downgrade)|"
+    # 애널리스트 목표주가·투자의견, '오늘의 주가 종목' 기사
+    r"\$\d[\d,.]*\s?(price )?target|reiterat\w* (a |its )?(buy|sell|hold|overweight|underweight|outperform|neutral)|"
+    r"\b(buy|sell|hold|overweight|underweight|outperform) rating|stocks that explain|today[’']?s market|"
+    r"stocks (moving|making (big |the biggest )?moves|to watch)|biggest (stock )?movers|"
     r"investors (cool|sour|flee|pile)|AI (power )?trade|"
     # 종목 해설·투자 권유
     r"\bstock\b|blue-?chip|price (target|prediction|forecast)|time to (buy|sell)|"
@@ -150,6 +157,9 @@ PR_NOISE = re.compile(
     r"comparison test|field test results|outdoor test|empirical (test|data)|yield gain|\d+\s?Wp\b|"
     # 전시회·웨비나·행사 홍보
     r"webinar|trade show|\bbooth\b|exhibition|to showcase|showcases? (at|its|new)|exhibits? at|"
+    # 시장조사 업체 홍보성 리포트 기사
+    r"market growth (is )?(supported|accelerated|driven|fueled|propelled|boosted) by|market outlook highlights|"
+    r"emerging industry trends|industry expansion through|"
     # 기사 아닌 매체 섹션 페이지
     r"^[\w\s&,'-]{0,60}\bnews\s*$",
     re.I,
@@ -178,7 +188,7 @@ URL_BLOCK = re.compile(r"/press-releases?/|/sponsored|/partner-content|/brandvoi
 # [추가] 11/27~30 선별 결과 반영: 중요도 낮은 세부 소식
 LOW_VALUE = re.compile(
     # 시공·운송 세부 단계 (터빈 설치 완료, 블레이드 운송 등)
-    r"completes? (final |last )?(turbine|foundation|monopile|cable|jacket) install|installation (is )?complete|"
+    r"completes? (final |last )?[\w-]{0,15}\s?(turbine|foundation|monopile|cable|jacket) install|installation (is )?complete|"
     r"(turbine|foundation|monopile|blade)s? (transport|delivery|deliveries|logistics)|transport (turbine )?blades?|in two pieces|"
     # 소프트웨어·장비 도입 소식
     r"\b(to use|uses|selects?|selected|deploys?|adopts?|picks?) .{0,40}\bsoftware\b|"
@@ -416,7 +426,7 @@ def entry_time(e):
 
 def fetch_feed(name: str, url: str):
     try:
-        r = requests.get(url, headers=BROWSER_HEADERS, timeout=20)
+        r = requests.get(url, headers=BROWSER_HEADERS, timeout=15)
         r.raise_for_status()
         entries = feedparser.parse(r.content).entries
         if not url.startswith("https://news.google.com"):
@@ -518,8 +528,10 @@ def collect():
     feeds.update({f"[검색] {n}": google_news_query_url(q) for n, q in WATCH_QUERIES.items()})
     cutoff = datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)
     items = []
-    for name, url in feeds.items():
-        for e in fetch_feed(name, url):
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        results = list(pool.map(lambda kv: (kv[0], fetch_feed(kv[0], kv[1])), feeds.items()))
+    for name, entries in results:
+        for e in entries:
             ts = entry_time(e)
             if ts and ts < cutoff:
                 continue
@@ -554,7 +566,7 @@ def resolve_google_news_url(url: str) -> str:
     try:
         from bs4 import BeautifulSoup
         art_id = url.split("?")[0].rstrip("/").split("/")[-1]
-        r = requests.get(f"https://news.google.com/articles/{art_id}", headers=BROWSER_HEADERS, timeout=15)
+        r = requests.get(f"https://news.google.com/articles/{art_id}", headers=BROWSER_HEADERS, timeout=10)
         r.raise_for_status()
         div = BeautifulSoup(r.text, "html.parser").select_one("c-wiz > div[data-n-a-sg]")
         if not div:
@@ -567,7 +579,7 @@ def resolve_google_news_url(url: str) -> str:
             "https://news.google.com/_/DotsSplashUi/data/batchexecute",
             headers={"content-type": "application/x-www-form-urlencoded;charset=UTF-8", **BROWSER_HEADERS},
             data=f"f.req={quote(json.dumps([req]))}",
-            timeout=15,
+            timeout=10,
         )
         r.raise_for_status()
         chunk = json.loads(r.text.split("\n\n")[1])[:-2]
@@ -582,7 +594,7 @@ def fetch_article_text(url: str) -> str:
     """기사 페이지에서 본문 문단만 뽑아옴. 유료벽·차단이면 빈 문자열."""
     try:
         from bs4 import BeautifulSoup
-        r = requests.get(url, headers=BROWSER_HEADERS, timeout=20)
+        r = requests.get(url, headers=BROWSER_HEADERS, timeout=12)
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
         for t in soup(["script", "style", "nav", "header", "footer", "aside", "form", "figure", "noscript"]):
@@ -627,7 +639,7 @@ def prepare_article(it):
     print(f"[INFO] 본문 {len(it['body'])}자 확보: {it['title'][:60]}")
 
 
-def summarize_batch(items) -> dict:
+def summarize_batch(items, timeout: int = 300) -> dict:
     """여러 기사를 Claude(구독 토큰)에 한 번에 보내 요약. {순번: {'핵심','키워드'}} 반환. 실패하면 빈 dict."""
     if not items:
         return {}
@@ -650,7 +662,7 @@ def summarize_batch(items) -> dict:
            "--no-session-persistence", "--output-format", "text",
            "표준입력으로 받은 지시와 기사 목록대로 JSON 배열만 출력해."]
     try:
-        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=300, env=env)
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, env=env)
         if r.returncode != 0:
             print(f"[WARN] Claude 호출 실패(코드 {r.returncode}): {(r.stderr or r.stdout)[-500:]}")
             return {}
@@ -700,6 +712,8 @@ def send_telegram(text: str) -> bool:
 def main():
     if not BOT_TOKEN or not CHAT_ID:
         raise SystemExit("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 환경변수를 설정하세요.")
+    t0 = time.time()
+    left = lambda: RUN_BUDGET_SEC - (time.time() - t0)
     seen = load_seen()
 
     # 1) 아직 안 보낸 후보 모으기 (제목이 완전히 같은 것 제외)
@@ -738,9 +752,12 @@ def main():
     picked = picked[:MAX_PER_RUN]
 
     # 3) 실제 기사 주소 확인 → 홍보성 주소는 버림(다시 잡히지 않게 seen에 기록)
+    print(f"[INFO] 후보 정리 완료 {len(picked)}건 ({int(time.time() - t0)}초 경과)")
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        list(pool.map(prepare_article, picked))
+    print(f"[INFO] 본문 수집 완료 ({int(time.time() - t0)}초 경과)")
     kept = []
     for it in picked:
-        prepare_article(it)
         if URL_BLOCK.search(it["link"]):
             print(f"[INFO] 홍보성 주소라 제외: {it['link']}")
             seen[it["key"]] = time.time()
@@ -748,20 +765,32 @@ def main():
         kept.append(it)
     picked = kept
 
-    # 4) Claude로 한 번에 요약
-    summaries = summarize_batch(picked)
+    save_seen(seen)   # 여기까지 걸러낸 기록을 먼저 저장
+
+    # 4) Claude로 한 번에 요약 (남은 시간이 부족하면 건너뛰고 제목만 게시)
+    send_time = SEND_INTERVAL * max(0, len(picked) - 1) + 60
+    if left() - send_time > 90:
+        summaries = summarize_batch(picked, timeout=int(min(300, left() - send_time - 30)))
+    else:
+        print("[WARN] 시간이 부족해 이번 실행은 요약 없이 게시")
+        summaries = {}
+    print(f"[INFO] 요약 단계 완료 ({int(time.time() - t0)}초 경과)")
 
     # 5) 전송 (메시지 사이 간격 SEND_INTERVAL초)
     sent = 0
     for i, it in enumerate(picked, 1):
         if sent:
+            if left() < SEND_INTERVAL + 20:
+                print(f"[WARN] 시간 예산 소진: 남은 {len(picked) - i + 1}건은 다음 실행에서 게시")
+                break
             time.sleep(SEND_INTERVAL)
         if send_telegram(build_message(it, summaries.get(i))):
             seen[it["key"]] = time.time()
             seen["t|" + it["title"]] = time.time()      # 같은 소식 판별용으로 제목 보관
             sent += 1
+            save_seen(seen)                              # 보낼 때마다 저장 (중간에 멈춰도 중복 게시 방지)
     save_seen(seen)
-    print(f"게시 {sent}건")
+    print(f"게시 {sent}건 (총 {int(time.time() - t0)}초)")
 
 
 # ---------------------------------------------------------------------------
