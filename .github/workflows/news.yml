@@ -19,6 +19,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 대기열에 밀렸던 실행도 직전 실행이 저장한 최신 기록(seen.json)으로 시작
+      - name: Get latest seen.json
+        run: git pull --ff-only origin "${GITHUB_REF_NAME}" || echo "[WARN] 최신 기록을 가져오지 못함"
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -47,4 +51,4 @@ jobs:
           git config user.name "github-actions"
           git config user.email "actions@github.com"
           git add seen.json
-          git diff --staged --quiet || (git commit -m "update seen" && git push)
+          git diff --staged --quiet || (git commit -m "update seen" && (git push || (git pull --rebase -X theirs origin "${GITHUB_REF_NAME}" && git push)))
